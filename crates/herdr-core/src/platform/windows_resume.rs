@@ -149,11 +149,48 @@ fn quoted(path: &Path) -> Option<String> {
     Some(value)
 }
 
+fn resume_posix_shell(shell: &[String], helper: &Path, file: &Path, first: bool) -> Option<Vec<String>> {
+    let exe = shell.first()?;
+    let name = Path::new(exe).file_stem()?.to_str()?;
+    if !["bash", "zsh", "sh", "dash", "fish"].iter().any(|shell| name.eq_ignore_ascii_case(shell)) {
+        return None;
+    }
+    if !shell[1..].iter().all(|s| matches!(s.as_str(), "-l" | "-i" | "-li" | "-il" | "--login")) {
+        return None;
+    }
+    let login = shell[1..].iter().any(|s| matches!(s.as_str(), "-l" | "-li" | "-il" | "--login"));
+    let (startup, interactive) = if login { ("-lic", "-li") } else { ("-ic", "-i") };
+    // MSYS shells take forward slashes; backslashes in native paths are not
+    // reliable command or argument text there.
+    let posix = |path: &Path| path.to_str().map(|text| text.replace('\\', "/"));
+    let helper = posix(helper)?;
+    let file = posix(file)?;
+    let self_exe = posix(Path::new(exe))?;
+    // MSYS exec starts a new Windows process, but herdr-core watches the root
+    // shell pid, so run the helper, then either exit or start a child shell.
+    let script = if name.eq_ignore_ascii_case("fish") {
+        if first {
+            "\"$argv[1]\" __resume \"$argv[2]\" --first".to_owned()
+        } else {
+            format!("\"$argv[1]\" __resume \"$argv[2]\"; \"$argv[3]\" {interactive}")
+        }
+    } else if first {
+        "\"$1\" __resume \"$2\" --first".to_owned()
+    } else {
+        format!("\"$1\" __resume \"$2\"; \"$0\" {interactive}")
+    };
+    Some(if name.eq_ignore_ascii_case("fish") {
+        vec![exe.clone(), startup.into(), script, helper, file, self_exe]
+    } else {
+        vec![exe.clone(), startup.into(), script, self_exe, helper, file]
+    })
+}
+
 pub(crate) fn resume_shell(shell: &[String], helper: &Path, file: &Path, first: bool) -> Option<Vec<String>> {
     let exe = shell.first()?;
     let name = Path::new(exe).file_stem()?.to_str()?;
     if !name.eq_ignore_ascii_case("pwsh") && !name.eq_ignore_ascii_case("powershell") {
-        return None;
+        return resume_posix_shell(shell, helper, file, first);
     }
     let opts = &shell[1..];
     let mut argv = vec![exe.clone()];
@@ -220,5 +257,94 @@ mod tests {
             argv[3].strip_prefix(PROMPT_HOOK),
             Some(r"; & 'C:\O''Name\hc.exe' __resume 'C:\‘‘folder’’\$x.json'")
         );
+    }
+
+    fn git_bash() -> Option<PathBuf> {
+        let program_files = std::env::var_os("ProgramFiles")?;
+        ["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe"]
+            .into_iter()
+            .map(|rel| Path::new(&program_files).join(rel))
+            .find(|path| path.is_file())
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hc-resume-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn posix_shells_resume_without_turning_the_root_shell_into_another_process() {
+        let helper = Path::new(r"C:\O'Name\hc.exe");
+        let file = Path::new(r"C:\‘folder’\$x.json");
+        let shell = ["C:/Program Files/Git/usr/bin/zsh.exe".to_owned(), "-i".into(), "-l".into()];
+        let argv = resume_shell(&shell, helper, file, false).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "C:/Program Files/Git/usr/bin/zsh.exe".to_owned(),
+                "-lic".into(),
+                r#""$1" __resume "$2"; "$0" -li"#.into(),
+                "C:/Program Files/Git/usr/bin/zsh.exe".into(),
+                "C:/O'Name/hc.exe".into(),
+                "C:/‘folder’/$x.json".into(),
+            ]
+        );
+        let first = resume_shell(&shell, helper, file, true).unwrap();
+        assert_eq!(first[2], r#""$1" __resume "$2" --first"#);
+        let plain = resume_shell(&["bash.exe".into(), "-i".into()], helper, file, false).unwrap();
+        assert_eq!(&plain[..3], ["bash.exe", "-ic", r#""$1" __resume "$2"; "$0" -i"#]);
+        let fish = resume_shell(&["fish.exe".into(), "-i".into()], helper, file, false).unwrap();
+        assert_eq!(fish[2], r#""$argv[1]" __resume "$argv[2]"; "$argv[3]" -i"#);
+        assert!(resume_shell(&["bash.exe".into(), "-c".into()], helper, file, false).is_none());
+        assert!(resume_shell(&["cmd.exe".into()], helper, file, false).is_none());
+    }
+
+    #[test]
+    fn git_bash_runs_the_helper_with_the_exact_launch_path_in_a_pipe() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let Some(bash) = git_bash() else { return };
+        let bash = bash.display().to_string().replace('\\', "/");
+        let helper = Path::new(&bash);
+        let file = Path::new(r"C:\O'Name\resume ‘file’.json");
+
+        let first_dir = temp_dir("first");
+        std::fs::write(first_dir.join("__resume"), "printf 'HELPER:%s:%s\\n' \"$1\" \"${2:-}\" > helper.out\n")
+            .unwrap();
+        let argv = resume_shell(&[bash.clone(), "-i".into()], helper, file, true).unwrap();
+        let out =
+            Command::new(&argv[0]).args(&argv[1..]).current_dir(&first_dir).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(first_dir.join("helper.out")).unwrap(),
+            "HELPER:C:/O'Name/resume ‘file’.json:--first\n"
+        );
+
+        let shell_dir = temp_dir("shell");
+        std::fs::write(shell_dir.join("__resume"), "printf 'HELPER:%s:%s\\n' \"$1\" \"${2:-}\" > helper.out\n")
+            .unwrap();
+        let argv = resume_shell(&[bash.clone(), "-i".into()], helper, file, false).unwrap();
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir(&shell_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"echo SHELL_BACK\nexit\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("SHELL_BACK"), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(shell_dir.join("helper.out")).unwrap(),
+            "HELPER:C:/O'Name/resume ‘file’.json:\n"
+        );
+
+        std::fs::remove_dir_all(first_dir).unwrap();
+        std::fs::remove_dir_all(shell_dir).unwrap();
     }
 }

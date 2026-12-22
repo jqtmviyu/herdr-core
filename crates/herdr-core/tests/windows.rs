@@ -871,6 +871,87 @@ fn configured_shell_uses_argv_and_is_read_live_for_new_and_recovered_terminals()
     }
 }
 
+fn git_bash() -> Option<String> {
+    let program_files = std::env::var("ProgramFiles").ok()?;
+    [r"Git\bin\bash.exe", r"Git\usr\bin\bash.exe"]
+        .into_iter()
+        .map(|rel| Path::new(&program_files).join(rel))
+        .find(|path| path.is_file())
+        .map(|path| path.display().to_string().replace('\\', "/"))
+}
+
+fn elevated_token() -> bool {
+    let out = Command::new("whoami").args(["/groups"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).contains("S-1-16-12288")
+}
+
+#[test]
+fn git_bash_shell_resumes_a_reported_program_and_returns_to_a_shell() {
+    let Some(bash) = git_bash() else { return };
+    // OSC 7577 is disabled for elevated Windows accounts, including GitHub runners.
+    if elevated_token() {
+        return;
+    }
+    let s = Session::new();
+    let saved = s.root.join("saved-cwd");
+    std::fs::create_dir(&saved).unwrap();
+    let config = s.root.join("config/herdr-core/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let shell = serde_json::json!([bash, "-i", "-l"]);
+    std::fs::write(&config, format!("shell = {shell}\n")).unwrap();
+
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let resumed = "printf 'RESUMED\\n'; printf ok > resumed.txt";
+    let reporter = format!(
+        r#"encode() {{ printf '%s' "$1" | base64 | tr -d '\r\n'; }}
+body="pid=$$:time=$(date +%s):argv=$(encode {bash}),$(encode '-c'),$(encode {resumed}):cwd=$(encode "$(cygpath -w "$PWD")")"
+mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | sha256sum | awk '{{print $1}}')
+printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac"
+echo REPORT_SENT
+while :; do sleep 1; done
+"#,
+        bash = quote(&bash),
+        resumed = quote(resumed),
+    );
+    let reporter_path = s.root.join("reporter.sh");
+    std::fs::write(&reporter_path, reporter).unwrap();
+
+    s.json(&["server", "start"]);
+    let t = s.bg(&["--keep"]);
+    let saved = saved.display().to_string().replace('\\', "/");
+    let reporter_path = reporter_path.display().to_string().replace('\\', "/");
+    s.out(&[
+        "send",
+        &t,
+        &format!(
+            "cd \"$(cygpath -u {saved})\" && bash \"$(cygpath -u {reporter_path})\"",
+            saved = quote(&saved),
+            reporter_path = quote(&reporter_path),
+        ),
+    ]);
+    wait_until("report sent", || s.read(&t).contains("REPORT_SENT"));
+    let state_file = s.root.join("state/herdr-core").join(&s.name).join("terminals.json");
+    wait_until("resume record saved", || {
+        std::fs::read_to_string(&state_file).is_ok_and(|text| text.contains(r#""record""#))
+    });
+
+    let old = s.json(&["get", &t])["pid"].as_u64().unwrap();
+    let holder = s.json(&["server", "status"])["holder"]["pid"].as_u64().unwrap();
+    Command::new("taskkill").args(["/F", "/PID", &holder.to_string()]).output().unwrap();
+    wait_until("replacement shell", || s.json(&["get", &t])["pid"].as_u64().is_some_and(|p| p != old));
+    let proof = Path::new(&saved).join("resumed.txt");
+    let start = Instant::now();
+    while !proof.is_file() {
+        assert!(start.elapsed() < Duration::from_secs(10), "resumed program did not run; screen: {:?}", s.read(&t));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read_to_string(proof).unwrap(), "ok");
+    wait_until("resumed output", || s.read(&t).contains("RESUMED"));
+
+    s.out(&["send", &t, "echo SHELL_BACK"]);
+    wait_until("shell back", || s.read(&t).contains("SHELL_BACK"));
+}
+
 #[test]
 fn a_lost_kept_terminal_shows_what_its_program_left_above_the_new_shell() {
     let s = Session::new();
