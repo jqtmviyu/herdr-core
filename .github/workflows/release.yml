@@ -1,14 +1,16 @@
 # A release: push a tag `v<version>` matching crates/herdr-core/Cargo.toml.
 # Five builds: Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x86_64.
 # Linux uses static musl for compatibility with older distros.
-# Upload versioned files first, core/latest.json last, so nobody sees a
-# version whose files aren't up yet.
+# Every successful build publishes a GitHub Release: tag pushes use that tag,
+# manual runs create a pre-release `v<version>-<sha>`. Tag pushes by upstream's
+# maintainer also upload to the release server (versioned files first,
+# core/latest.json last, so nobody sees a version whose files aren't up yet).
 name: release
 
 on:
   push:
     tags: ["v*"]
-  # Builds only; publishing needs a tag.
+  # Manual runs build master and publish a pre-release.
   workflow_dispatch:
 
 permissions:
@@ -231,3 +233,52 @@ jobs:
           s3 dist/manifest.json "s3://$BUCKET/core/latest.json" --cache-control "no-cache" --content-type application/json
           s3 distribution/install.sh "s3://$BUCKET/core/install.sh" --cache-control "no-cache" --content-type text/x-shellscript
           s3 distribution/install.ps1 "s3://$BUCKET/core/install.ps1" --cache-control "no-cache" --content-type text/plain
+
+  # Fork-friendly publishing: works on manual runs too (a fork has no Apple
+  # signing secrets, so tag-push builds fail at macOS signing before this job).
+  github-release:
+    needs: [build, sign-windows]
+    if: >-
+      !cancelled() && needs.build.result == 'success' && needs.sign-windows.result != 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Notes and manifest
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/herdr-core/Cargo.toml | head -1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            awk -v heading="## [$version] - " '
+              index($0, heading) == 1 { found = 1; next }
+              found && /^## / { exit }
+              found { print }
+            ' CHANGELOG.md > release-notes.md
+            export NOTES="$(awk -v heading="## [$version] - " 'index($0, heading) == 1 { found = 1; next } found && /^## / { exit } found && /^- / { sub(/^- /, ""); print; exit }' CHANGELOG.md)"
+          else
+            tag="v${version}-${GITHUB_SHA::7}"
+            printf 'Manual build of `%s` at `%s`.\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" > release-notes.md
+          fi
+          [ -s release-notes.md ] || echo "herdr-core $version" > release-notes.md
+          echo "tag=$tag" >> "$GITHUB_ENV"
+          scripts/manifest dist > dist/manifest.json && cat dist/manifest.json
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(dist/herdr-core-*.tar.gz dist/herdr-core-*.zip dist/manifest.json)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release create "$tag" "${files[@]}" --title "$tag" --notes-file release-notes.md
+          else
+            gh release create "$tag" "${files[@]}" --target "$GITHUB_SHA" --title "$tag" --prerelease --notes-file release-notes.md
+          fi
